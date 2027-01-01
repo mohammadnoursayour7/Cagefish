@@ -6,7 +6,16 @@ type: software
 authors:
   - given-names: Mohammad Nour
     family-names: Sayour
+    affiliation: Beirut Arab University
+version: "1.0"
+date-released: "2027-01-01"
 license: GPL-3.0-or-later
+url: https://github.com/mohammadnoursayour7/Cagefish
+repository-code: https://github.com/mohammadnoursayour7/Cagefish
+keywords:
+  - computer chess
+  - endgame studies
+  - proof-number search
 references:
   - type: software
     title: Stockfish
