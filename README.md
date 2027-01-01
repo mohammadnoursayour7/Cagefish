@@ -1,161 +1,97 @@
-<div align="center">
+# Cagefish
 
-  [![Stockfish][stockfish128-logo]][website-link]
+**A chess engine for endgame studies, based on Stockfish 19.**
+By Mohammad Nour Sayour
 
-  <h3>Stockfish</h3>
+Strong engines still miss the key move of some composed endgame studies, because the move looks bad at first. Cagefish is a modified Stockfish 19 that saves part of its computing for moves like that.
 
-  A free and strong UCI chess engine.
-  <br>
-  <strong>[Explore Stockfish docs »][wiki-link]</strong>
-  <br>
-  <br>
-  [Report bug][issue-link]
-  ·
-  [Open a discussion][discussions-link]
-  ·
-  [Discord][discord-link]
-  ·
-  [Blog][website-blog-link]
+[**Download for Windows**](../../releases/latest) · [How it works](#how-it-works) · [Results](#results) · [Build it yourself](#build-it-yourself)
 
-  [![Build][build-badge]][build-link]
-  [![License][license-badge]][license-link]
-  <br>
-  [![Release][release-badge]][release-link]
-  [![Commits][commits-badge]][commits-link]
-  <br>
-  [![Website][website-badge]][website-link]
-  [![Fishtest][fishtest-badge]][fishtest-link]
-  [![Discord][discord-badge]][discord-link]
+## An example
 
-</div>
+| White to move and win | After 18.Nxc3, mate |
+| :---: | :---: |
+| ![Start position](docs/example_start.svg) | ![Final position, Black is mated](docs/example_mate.svg) |
 
-## Overview
+*M. Babic, Yugoslav championship 1996, number 18 of the public CCET test set*
 
-[Stockfish][website-link] is a **free and strong UCI chess engine** derived from
-Glaurung 2.1 that analyzes chess positions and computes the optimal moves.
+`1n6/Pp1p1p1p/1P1P1P1P/4K3/2p5/p7/rpp1P3/qkb1R3 w - - 0 1`
 
-Stockfish **does not include a graphical user interface** (GUI) that is required
-to display a chessboard and to make it easy to input moves. These GUIs are
-developed independently from Stockfish and are available online. **Read the
-documentation for your GUI** of choice for information about how to use
-Stockfish with it.
+White promotes five pawns, each time to a knight, while the black king stays caged in the corner:
 
-See also the Stockfish [documentation][wiki-usage-link] for further usage help.
+1.axb8=N c3 2.Na6 bxa6 3.b7 a5 4.b8=N a4 5.Nc6 dxc6 6.d7 c5 7.d8=N c4 8.Ne6 fxe6 9.Kd6 e5 10.f7 e4 11.f8=N e3 12.Ng6 hxg6 13.h7 g5 14.h8=N g4 15.Ng6 g3 16.Nf4 g2 17.Nd5 g1=Q 18.Nxc3 mate
 
-## Files
+With 4 threads and 12 million positions per move, Cagefish mated on move 18 in 3 of 3 runs. Stockfish 19 took a queen on move 1 in 3 of 3 runs, with a score of 0.00, and made the same choice after 1.5 billion positions.
 
-This distribution of Stockfish consists of the following files:
+## How it works
 
-  * [README.md][readme-link], the file you are currently reading.
+With 4 threads, one thread is the normal Stockfish search. The others look beyond its favourite move:
 
-  * [Copying.txt][license-link], a text file containing the GNU General Public
-    License version 3.
+1. **Rivals (2 threads).** They search every move except the current favourites, so the other moves get full attention.
+2. **Cage search (1 thread).** It follows lines where the opponent has few replies, however bad the material looks, and asks: can we force a winning score? It is a proof-number search.
+3. **Stalemate search (same thread as the cage search).** It runs only when the engine is losing. It looks for a forced draw by giving everything away.
 
-  * [AUTHORS][authors-link], a text file with the list of authors for the project.
+Stockfish's evaluation network is unchanged. When a helper overrules the normal move, the engine prints `info string Cagefish: Stockfish wanted ...`.
 
-  * [src][src-link], a subdirectory containing the full source code, including a
-    Makefile that can be used to compile Stockfish on Unix-like systems.
+## Results
 
-  * a file with the .nnue extension, storing the neural network for the NNUE
-    evaluation. Binary distributions will have this file embedded.
+Both engines played 1,244 studies to the end, with 4 threads and 12 million positions per move.
 
-## Contributing
+| Studies | Number | Cagefish | Stockfish 19 | Only Cagefish | Only Stockfish |
+| --- | --- | --- | --- | --- | --- |
+| **Hard** | 851 | **753 (88.5%)** | 655 (77.0%) | 112 | 14 |
+| Easy | 393 | 388 (98.7%) | 386 (98.2%) | 4 | 2 |
 
-__See [Contributing Guide](CONTRIBUTING.md).__
+Please read these numbers with care:
 
-### Donating hardware
+- "Hard" means that Stockfish 19 misses the first move in a short search (1 thread, 1 million positions). This favours Cagefish.
+- On easy studies there was no clear difference.
+- Stockfish ran in its normal setting. With MultiPV 2 it came much closer in earlier tests of the first move.
+- **This is not a claim that Cagefish is stronger in normal games.** It is a tool for studies.
 
-Improving Stockfish requires a massive amount of testing. You can donate your
-hardware resources by installing the [Fishtest Worker][worker-link] and viewing
-the current tests on [Fishtest][fishtest-link].
+The rules, written before each part was played, and the result of every study are in [`results`](results).
 
-### Improving the code
+## Use it
 
-In the [chessprogramming wiki][programming-link], many techniques used in
-Stockfish are explained with a lot of background information.
-The [section on Stockfish][programmingsf-link] describes many features
-and techniques used by Stockfish. However, it is generic rather than
-focused on Stockfish's precise implementation.
+Cagefish is a UCI engine without its own board. Use it in a chess program such as Cute Chess, Arena or En Croissant.
 
-The engine testing is done on [Fishtest][fishtest-link].
-If you want to help improve Stockfish, please read this [guideline][guideline-link]
-first, where the basics of Stockfish development are explained.
+1. Download the zip from the [latest release](../../releases/latest) and unpack it. It needs 64-bit Windows and a processor with AVX2.
+2. Add `Cagefish.exe` as an engine in your chess program.
+3. Set **Threads** to 4 and **Hash** to 1024. With 2 threads there are no rivals, and with 1 thread it plays like normal Stockfish.
 
-Discussions about Stockfish take place these days mainly in the Stockfish
-[Discord server][discord-link]. This is also the best place to ask questions
-about the codebase and how to improve it.
+To ask about one position in plain words, keep `AskCagefish.exe` in the same folder, double-click it and paste the position (FEN).
 
-## Compiling Stockfish
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `Cage` | 1 | Cage search, 0 = off |
+| `Save` | 4 | Stalemate search, 0 = off |
+| `Rival` | 2 | Number of rival threads, 0 = off |
 
-Stockfish has support for 32 or 64-bit CPUs, certain hardware instructions,
-big-endian machines such as Power PC, and other platforms.
+The other added options are for tests and are best left alone.
 
-On Unix-like systems, it should be easy to compile Stockfish directly from the
-source code with the included Makefile in the folder `src`. In general, it is
-recommended to run `make help` to see a list of make targets with corresponding
-descriptions. An example suitable for most Intel and AMD chips:
+## Build it yourself
+
+You need `make` and a C++ compiler. The network file is downloaded during the build.
 
 ```
 cd src
-make -j profile-build
+make -j build ARCH=x86-64-avx2
 ```
 
-Detailed compilation instructions for all platforms can be found in our
-[documentation][wiki-compile-link]. Our wiki also has information about
-the [UCI commands][wiki-uci-link] supported by Stockfish.
+The program is then `src/stockfish`, and it reports itself as Cagefish. For Windows, add `COMP=mingw`. The small helper in [`tools/ask`](tools/ask) is written in Go:
 
-## Terms of use
+```
+cd tools/ask
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o AskCagefish.exe .
+```
 
-Stockfish is free and distributed under the
-[**GNU General Public License version 3**][license-link] (GPL v3). Essentially,
-this means you are free to do almost exactly what you want with the program,
-including distributing it among your friends, making it available for download
-from your website, selling it (either by itself or as part of some bigger
-software package), or using it as the starting point for a software project of
-your own.
+## Credits and licence
 
-The only real limitation is that whenever you distribute Stockfish in some way,
-you MUST always include the license and the full source code (or a pointer to
-where the source code can be found) to generate the exact binary you are
-distributing. If you make any changes to the source code, these changes must
-also be made available under GPL v3.
+- **Stockfish.** Cagefish is Stockfish 19 (tag `sf_19`) with changes made in December 2026. Nearly all of the chess strength comes from the [Stockfish developers](AUTHORS). This is not an official Stockfish version, so please don't send them bug reports about it.
+- **Author.** Mohammad Nour Sayour set the goal, explained studies by hand, proposed the ideas behind the cage and stalemate searches, and directed the work.
+- **Use of AI.** The code of the changes, the test scripts and the first draft of the texts were written with Claude, an AI assistant by Anthropic, at the author's direction.
+- **Studies.** The test studies come from Harold van der Heijden's Endgame Study Database VI. Its positions are licensed and are not included here.
+- **Network.** Stockfish's network was trained on data from the Leela Chess Zero project, available under the Open Database License.
+- **Board pictures.** Made with [python-chess](https://github.com/niklasf/python-chess), pieces by Colin M.L. Burnett.
 
-## Acknowledgements
-
-Stockfish uses neural networks trained on [data provided by the Leela Chess Zero
-project][lc0-data-link], which is made available under the [Open Database License][odbl-link] (ODbL).
-
-
-[authors-link]:       https://github.com/official-stockfish/Stockfish/blob/master/AUTHORS
-[build-link]:         https://github.com/official-stockfish/Stockfish/actions/workflows/stockfish.yml
-[commits-link]:       https://github.com/official-stockfish/Stockfish/commits/master
-[discord-link]:       https://discord.gg/GWDRS3kU6R
-[issue-link]:         https://github.com/official-stockfish/Stockfish/issues/new?assignees=&labels=&template=BUG-REPORT.yml
-[discussions-link]:   https://github.com/official-stockfish/Stockfish/discussions/new
-[fishtest-link]:      https://tests.stockfishchess.org/tests
-[guideline-link]:     https://github.com/official-stockfish/fishtest/wiki/Creating-my-first-test
-[license-link]:       https://github.com/official-stockfish/Stockfish/blob/master/Copying.txt
-[programming-link]:   https://www.chessprogramming.org/Main_Page
-[programmingsf-link]: https://www.chessprogramming.org/Stockfish
-[readme-link]:        https://github.com/official-stockfish/Stockfish/blob/master/README.md
-[release-link]:       https://github.com/official-stockfish/Stockfish/releases/latest
-[src-link]:           https://github.com/official-stockfish/Stockfish/tree/master/src
-[stockfish128-logo]:  https://stockfishchess.org/images/logo/icon_128x128.png
-[uci-link]:           https://backscattering.de/chess/uci/
-[website-link]:       https://stockfishchess.org
-[website-blog-link]:  https://stockfishchess.org/blog/
-[wiki-link]:          https://github.com/official-stockfish/Stockfish/wiki
-[wiki-compile-link]:  https://github.com/official-stockfish/Stockfish/wiki/Compiling-from-source
-[wiki-uci-link]:      https://github.com/official-stockfish/Stockfish/wiki/UCI-&-Commands
-[wiki-usage-link]:    https://github.com/official-stockfish/Stockfish/wiki/Download-and-usage
-[worker-link]:        https://github.com/official-stockfish/fishtest/wiki/Running-the-worker
-[lc0-data-link]:      https://storage.lczero.org/files/training_data
-[odbl-link]:          https://opendatacommons.org/licenses/odbl/odbl-10.txt
-
-[build-badge]:        https://img.shields.io/github/actions/workflow/status/official-stockfish/Stockfish/stockfish.yml?branch=master&style=for-the-badge&label=stockfish&logo=github
-[commits-badge]:      https://img.shields.io/github/commits-since/official-stockfish/Stockfish/latest?style=for-the-badge
-[discord-badge]:      https://img.shields.io/discord/435943710472011776?style=for-the-badge&label=discord&logo=Discord
-[fishtest-badge]:     https://img.shields.io/website?style=for-the-badge&down_color=red&down_message=Offline&label=Fishtest&up_color=success&up_message=Online&url=https%3A%2F%2Ftests.stockfishchess.org%2Ftests%2Ffinished
-[license-badge]:      https://img.shields.io/github/license/official-stockfish/Stockfish?style=for-the-badge&label=license&color=success
-[release-badge]:      https://img.shields.io/github/v/release/official-stockfish/Stockfish?style=for-the-badge&label=official%20release
-[website-badge]:      https://img.shields.io/website?style=for-the-badge&down_color=red&down_message=Offline&label=website&up_color=success&up_message=Online&url=https%3A%2F%2Fstockfishchess.org
+Cagefish is free software under the [GNU General Public License, version 3](Copying.txt). If you share it or a changed version, the source code must be available under the same licence.

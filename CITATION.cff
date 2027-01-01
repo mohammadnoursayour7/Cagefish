@@ -1,23 +1,16 @@
-# This CITATION.cff file was generated with cffinit.
-# Visit https://bit.ly/cffinit to generate yours today!
-
 cff-version: 1.2.0
-title: Stockfish
-message: >-
-  Please cite this software using the metadata from this
-  file.
+message: If you use Cagefish, please cite it, and Stockfish as well.
+title: Cagefish
+abstract: A chess engine for endgame studies, based on Stockfish 19.
 type: software
 authors:
-  - name: The Stockfish developers (see AUTHORS file)
-repository-code: 'https://github.com/official-stockfish/Stockfish'
-url: 'https://stockfishchess.org/'
-repository-artifact: 'https://stockfishchess.org/download/'
-abstract: Stockfish is a free and strong UCI chess engine.
-keywords:
-  - chess
-  - artificial intelligence (AI)
-  - tree search
-  - alpha-beta search
-  - neural networks (NN)
-  - efficiently updatable neural networks (NNUE)
-license: GPL-3.0
+  - given-names: Mohammad Nour
+    family-names: Sayour
+license: GPL-3.0-or-later
+references:
+  - type: software
+    title: Stockfish
+    version: "19"
+    authors:
+      - name: The Stockfish developers
+    url: https://stockfishchess.org/

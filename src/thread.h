@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "memory.h"
@@ -111,6 +112,29 @@ class Thread {
 // ThreadPool struct handles all the threads-related stuff like init, starting,
 // parking and, most importantly, launching a thread. All the access to threads
 // is done through this class.
+// Where the cage thread and Stockfish tell each other what they found
+struct CageBoard {
+    std::atomic<int>  score{0x7fffffff};  // Stockfish's score so far in centipawns; this value = none yet
+    std::atomic<bool> found{false};
+    std::atomic<Move> favourite[64];  // of the main thread, of the first rival, ...
+    std::mutex        m;
+    Move              move = Move::none();
+    std::string       line;
+    int               goal = 0, below = 0;
+    bool              sure = false;  // a proof without any judgment by Stockfish
+    // Save search: our answers in all positions of the last proof, kept for the next moves of the game
+    std::unordered_map<Key, Move> plan;
+
+    void publish(Move, const std::string& line, int goal, int below, bool sure = true);
+    void withdraw();
+    bool beats(Value v, const Position& pos) const;
+    void clear() {
+        score = 0x7fffffff, found = false, sure = false;
+        for (auto& f : favourite)
+            f = Move::none();
+    }
+};
+
 class ThreadPool {
    public:
     ThreadPool() {}
@@ -155,6 +179,7 @@ class ThreadPool {
     void ensure_network_replicated();
 
     std::atomic_bool stop, increaseDepth;
+    CageBoard        cageBoard;
 
     auto cbegin() const noexcept { return threads.cbegin(); }
     auto begin() noexcept { return threads.begin(); }

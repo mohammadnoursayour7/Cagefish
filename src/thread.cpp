@@ -273,6 +273,7 @@ void ThreadPool::clear() {
     main_manager()->bestPreviousAverageScore = VALUE_INFINITE;
     main_manager()->previousTimeReduction    = 0.85;
 
+    cageBoard.plan.clear();
     main_manager()->callsCnt           = 0;
     main_manager()->bestPreviousScore  = VALUE_INFINITE;
     main_manager()->originalTimeAdjust = -1;
@@ -359,18 +360,28 @@ Thread* ThreadPool::get_best_thread() const {
     Thread* bestThread = threads.front().get();
     Value   minScore   = VALUE_INFINITE;
 
+    // The cage thread has no score of its own
+    auto votes_here = [&](const std::unique_ptr<Thread>& th) {
+        return th == threads.front()
+            || (!th->worker->cageHelper && !th->worker->rival && th->worker->rootMoves[0].score != -VALUE_INFINITE);
+    };
+
     std::unordered_map<Move, i64, Move::MoveHash> votes(
       2 * std::min(size(), bestThread->worker->rootMoves.size()));
 
     for (auto&& th : threads)
-        minScore = std::min(minScore, th->worker->rootMoves[0].score);
+        if (votes_here(th))
+            minScore = std::min(minScore, th->worker->rootMoves[0].score);
 
     // Vote according to score, and select the best thread
     for (auto&& th : threads)
-        votes[th->worker->rootMoves[0].pv[0]] += th->worker->rootMoves[0].score - minScore + 14;
+        if (votes_here(th))
+            votes[th->worker->rootMoves[0].pv[0]] += th->worker->rootMoves[0].score - minScore + 14;
 
     for (auto&& th : threads)
     {
+        if (!votes_here(th))
+            continue;
         const auto& bestThreadMove = bestThread->worker->rootMoves[0];
         const auto& newThreadMove  = th->worker->rootMoves[0];
 

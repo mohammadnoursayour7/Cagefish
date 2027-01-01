@@ -104,6 +104,59 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "MultiPV", Option(1, 1, MAX_MOVES));
 
+    // Cagefish: 9999 = off, otherwise "go nodes N" tries to prove a score >= CageGoal (centipawns)
+    // One thread of a normal search (with 2 threads or more) asks the cage questions
+    options.add("Cage", Option(1, 0, 1));
+    // Save search inside the cage thread, only when we are losing: its share of the time, 0 = off
+    options.add("Save", Option(4, 0, 20));
+    options.add("CageShare", Option(2, 1, 20));
+    options.add("SavePublish", Option(4000, 1, 100000000));  // nodes per judged end before a claim counts
+    // Save search: 1 = "go nodes N" runs only this search (for tests)
+    options.add("SaveMode", Option(0, 0, 1));
+    options.add("SaveGoal", Option(-30, -9999, 9999));
+    options.add("SaveConfirm", Option(6, 1, 30));
+    options.add("SaveVerify", Option(1000, 1, 100000000));
+    options.add("SaveStep", Option(4, 2, 20));
+    options.add("SaveMaxVerify", Option(256000, 1, 1000000000));
+    options.add("SaveBreadth", Option(16, 0, 64));
+    options.add("SaveMad", Option(1, 0, 20));      // ... when only one piece can still move
+    options.add("SaveTrace", Option(0, 0, 1));
+    options.add("SaveKing", Option(1, 0, 20));     // cost of a free square of our king
+    options.add("SavePiece", Option(2, 0, 20));    // ... of a piece that can move
+    options.add("SavePawn", Option(2, 0, 20));     // ... of a pawn that can move
+    options.add("SaveScale", Option(32, 0, 200));  // weight of the three together, in 1/16
+    options.add("SaveReply", Option(16, 0, 200));  // weight of the opponent's number of replies, in 1/16
+    options.add("SaveOwn", Option(8, 1, 100));
+    options.add("SaveLocked", Option(3, 0, 40));
+    options.add("SaveDepth", Option(60, 4, 100));
+    options.add("SaveEps", Option(25, 0, 400));
+    options.add("Rival", Option(2, 0, 60));
+    options.add("RivalWide", Option(0, 0, 4096));
+    options.add("RivalWidePly", Option(9, 1, 100));
+    options.add("CageGoal", Option(9999, -9999, 9999));
+    options.add("CageConfirm", Option(8, 1, 30));
+    options.add("CageEps", Option(25, 0, 400));
+    options.add("CageKing", Option(1, 0, 10));
+    options.add("CageEval", Option(10, 0, 100));
+    options.add("CageOwn", Option(8, 1, 100));
+    options.add("CageDepth", Option(60, 4, 120));
+    options.add("CageMaxKing", Option(9, 1, 9));
+    options.add("CageMaxMoves", Option(222, 1, 222));
+    options.add("CageSafe", Option(0, 0, 222));
+    options.add("CageThreat", Option(0, 0, 1000));
+    // Draw prover: 0 = off, 1 = proof only, 2 = Stockfish may judge the exits
+    options.add("HoldMode", Option(0, 0, 2));
+    options.add("HoldGoal", Option(150, -9999, 9999));
+    options.add("CageHoldCost", Option(3, 1, 99));
+    options.add("CageHold", Option(0, 0, 90));  // percent of the nodes the prover may use inside a draw search
+    options.add("HoldTry", Option(0, 0, 20));
+    options.add("HoldDump", Option(0, 0, 1));
+    options.add("XKind", Option(0, 0, 3));
+    options.add("XWidth", Option(2, 1, 200));
+    options.add("XLoss", Option(0, 0, 99));
+    options.add("XEval", Option(0, 0, 1));
+    options.add("XTake", Option(0, 0, 1));
+
     options.add("Skill Level", Option(20, 0, 20));
 
     options.add("Move Overhead", Option(10, 0, 5000));

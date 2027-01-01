@@ -19,6 +19,9 @@
 #include "search.h"
 
 #include <algorithm>
+#include <deque>
+#include <vector>
+#include <unordered_map>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -190,14 +193,26 @@ void Search::Worker::ensure_network_replicated() {
 
 void Search::Worker::start_searching() {
 
-    accumulatorStack.reset();
+    accumulatorStacks[accNo].reset();
 
     // Non-main threads go directly to iterative_deepening()
     if (!is_mainthread())
     {
-        iterative_deepening();
+        const bool helpers = limits.mate == 0 && rootMoves.size() > 1 && !tbConfig.rootInTB;
+        cageHelper = helpers && int(options["Cage"]) && threadIdx + 1 == threads.size();
+        rivalWide = int(options["RivalWide"]), rivalWidePly = int(options["RivalWidePly"]);
+        // The last threads are the helpers: ..., second rival, first rival, cage
+        const int fromEnd = int(threads.size()) - int(threadIdx) - int(options["Cage"]);
+        rival = helpers && threads.size() > 2 && fromEnd >= 1 && fromEnd <= int(options["Rival"]) ? fromEnd : 0;
+        skipped.clear();
+        if (cageHelper)
+            cage_thread();
+        else
+            iterative_deepening();
         return;
     }
+    cageHelper = false, rival = 0;
+    threads.cageBoard.clear();
 
     main_manager()->tm.init(limits, rootPos.side_to_move(), rootPos.game_ply(), options,
                             main_manager()->originalTimeAdjust);
@@ -209,6 +224,20 @@ void Search::Worker::start_searching() {
         main_manager()->updates.onUpdateNoMoves(
           {0, {rootPos.checkers() ? -VALUE_MATE : VALUE_DRAW, rootPos}});
         main_manager()->updates.onBestmove(UCIEngine::move(Move::none()), "");
+        return;
+    }
+
+    if (int(options["SaveMode"]))
+    {
+        save_search();
+        threads.stop = true;
+        return;
+    }
+
+    if (int(options["CageGoal"]) != 9999 || int(options["HoldMode"]))
+    {
+        cage_search();
+        threads.stop = true;
         return;
     }
 
@@ -244,6 +273,29 @@ void Search::Worker::start_searching() {
     if (!limits.depth && !skill.enabled())
         bestThread = threads.get_best_thread()->worker.get();
 
+    if (int(options["Rival"]))
+        for (auto&& th : threads)
+            if (th->worker->rival)
+                sync_cout << "info string rival" << th->worker->rival << " " << UCIEngine::move(th->worker->rootMoves[0].pv[0], false) << " score "
+                          << UCIEngine::to_cp(th->worker->rootMoves[0].score == -VALUE_INFINITE ? VALUE_ZERO : th->worker->rootMoves[0].score, rootPos)
+                          << " depth " << th->worker->rootDepth << " favourite "
+                          << UCIEngine::move(bestThread->rootMoves[0].pv[0], false) << " score "
+                          << UCIEngine::to_cp(bestThread->rootMoves[0].score, rootPos) << " depth " << bestThread->rootDepth << sync_endl;
+
+    // The cage found something that Stockfish does not see?
+    if (int(options["MultiPV"]) == 1 && threads.cageBoard.beats(bestThread->rootMoves[0].score, rootPos))
+    {
+        auto& found = threads.cageBoard;
+        main_manager()->output_pv(*bestThread, threads, tt, bestThread->rootDepth);
+        sync_cout << "info string Cagefish: Stockfish wanted "
+                  << UCIEngine::move(bestThread->rootMoves[0].pv[0], rootPos.is_chess960()) << " with score "
+                  << UCIEngine::to_cp(bestThread->rootMoves[0].score, rootPos) << sync_endl;
+        main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
+        main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
+        main_manager()->updates.onBestmove(UCIEngine::move(found.move, rootPos.is_chess960()), "");
+        return;
+    }
+
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
     main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
 
@@ -264,9 +316,1038 @@ void Search::Worker::start_searching() {
     main_manager()->updates.onBestmove(bestmove, ponder);
 }
 
+// ---------------------------------------------------------------------------
+// Cagefish cage search (df-pn with mobility initialisation).
+// phi/delta are seen from the side to move at a node: phi = cost to reach its
+// own aim, delta = cost for the other side. "Aim" is score >= goal for the
+// side that started the search, and stopping that for the defender. A node
+// where the defender has few moves is cheap, so caged positions are followed
+// deeply no matter how bad the material looks.
+struct Search::Worker::CageTable {
+    static constexpr u32 INF = 1u << 28;
+    struct Entry {
+        Key key;
+        u32 phi, delta;
+    };
+    std::vector<Entry> e{usize(1) << 21};
+    usize              seenMax = 600000;
+    void clear() {
+        std::fill(e.begin(), e.end(), Entry{0, 0, 0});
+        seen.clear(), path.clear(), probes.clear(), held.clear();
+        probeNodes = 0;
+    }
+    // Moves already generated for a position, so that coming back is free
+    struct Kid {
+        Move move;
+        Key  key;
+        bool end;  // no reply left, or only the kings
+    };
+    std::unordered_map<Key, std::vector<Kid>> seen;
+    std::vector<Key>                          path;  // positions on the way here
+    struct Probe {
+        int visits = 0;
+        int level[4] = {};  // next set size to try, per plan; 9 = this plan cannot work here
+    };
+    std::unordered_map<Key, Probe> probes;  // draw prover: what was tried where
+    std::unordered_map<Key, Move>  held;    // draw prover: position is a draw, with the move
+    u64                            probeNodes = 0;
+    static Key  sided(Key k, bool ours) { return ours ? k ^ 0x9E3779B97F4A7C15ULL : k; }
+    Entry* probe(Key k) {
+        Entry* b = &e[(k & (e.size() - 1)) & ~usize(3)];
+        for (int i = 0; i < 4; ++i)
+            if (b[i].key == k)
+                return b + i;
+        return nullptr;
+    }
+    void store(Key k, u32 phi, u32 delta) {
+        Entry* b = &e[(k & (e.size() - 1)) & ~usize(3)];
+        Entry* r = b;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (b[i].key == k || b[i].key == 0)
+            {
+                r = b + i;
+                break;
+            }
+            // Keep solved entries, replace the cheapest open one
+            auto worth = [](const Entry& x) {
+                return x.phi == 0 || x.delta == 0 ? INF : std::min(x.phi, x.delta);
+            };
+            if (worth(b[i]) < worth(*r))
+                r = b + i;
+        }
+        *r = {k, phi, delta};
+    }
+};
+
+void Search::Worker::read_cage_options() {
+    co.hold = int(options["CageHold"]), co.depth = int(options["CageDepth"]), co.maxMoves = int(options["CageMaxMoves"]);
+    co.maxKing = int(options["CageMaxKing"]), co.confirm = int(options["CageConfirm"]), co.eval = int(options["CageEval"]);
+    co.own = int(options["CageOwn"]), co.king = int(options["CageKing"]), co.holdCost = int(options["CageHoldCost"]);
+    co.safe = int(options["CageSafe"]), co.threat = int(options["CageThreat"]), co.eps = int(options["CageEps"]);
+}
+
+void Search::Worker::cage_visit(
+  CageTable& t, Position& pos, Stack* ss, bool ours, u32 phiLimit, u32 deltaLimit) {
+
+    constexpr u32 INF = CageTable::INF;
+    const Key     key = CageTable::sided(pos.raw_key(), ours);
+
+    if (cageGoal <= 0 && co.hold && hold_probe(t, pos, key, ours))
+    {
+        t.store(key, ours ? 0 : INF, ours ? INF : 0);
+        return;
+    }
+
+    struct Child {
+        Move move;
+        Key  key;
+        u32  phi, delta;  // from the child's side to move
+        u32   cost() const { return delta == 0 || delta >= INF ? delta : std::min(INF - 1, u32(float(delta))); }
+    };
+    std::vector<Child> kids;
+    StateInfo          st;
+
+    auto known = t.seen.find(key);
+    if (known != t.seen.end())
+        for (const auto& k : known->second)
+        {
+            Child c{k.move, k.key, 1, 1};
+            auto* h = t.probe(k.key);
+            if (!k.end && std::find(t.path.begin(), t.path.end(), k.key) != t.path.end())
+                h = nullptr;
+            if (!h && !k.end && std::find(t.path.begin(), t.path.end(), k.key) != t.path.end())
+            {
+                const bool happy = (cageGoal <= 0) == !ours;  // repetition is a draw
+                c.phi = happy ? 0 : INF, c.delta = happy ? INF : 0;
+            }
+            else if (h)
+                c.phi = h->phi, c.delta = h->delta;
+            // Too deep: same rule as for a position seen for the first time
+            if (!k.end && c.phi && c.delta && ss->ply + 1 >= co.depth)
+                c.phi = ours ? 0 : INF, c.delta = ours ? INF : 0;
+            kids.push_back(c);
+        }
+    else
+    for (const auto& m : MoveList<LEGAL>(pos))
+    {
+        const bool chk = pos.gives_check(m);
+        do_move(pos, m, st, chk, nullptr);
+        Child     c{m, CageTable::sided(pos.raw_key(), !ours), 1, 1};
+        const int replies = int(MoveList<LEGAL>(pos).size());
+        // Restricted lanes: our move must keep the enemy boxed in
+        if (ours && replies)
+        {
+            if (replies > co.maxMoves)
+            {
+                undo_move(pos, m);
+                continue;
+            }
+            if (co.maxKing < 9)
+            {
+                int          squares = 1;
+                const Square ksq     = pos.square<KING>(pos.side_to_move());
+                for (const auto& x : MoveList<LEGAL>(pos))
+                    squares += x.from_sq() == ksq && x.type_of() != CASTLING;
+                if (squares > co.maxKing)
+                {
+                    undo_move(pos, m);
+                    continue;
+                }
+            }
+        }
+        // reached(x): x == true means the starting side has its goal here
+        auto settle = [&](bool reached) {
+            const bool moverHappy = reached == !ours;  // the mover in the child is ours when !ours
+            c.phi   = moverHappy ? 0 : INF;
+            c.delta = moverHappy ? INF : 0;
+        };
+        const bool end = !replies || pos.count<ALL_PIECES>() == 2;
+        if (t.seen.size() < t.seenMax)
+            t.seen[key].push_back({m, c.key, end});
+        if (!replies)
+            settle(pos.checkers() ? ours : cageGoal <= 0), t.store(c.key, c.phi, c.delta);
+        else if (end)
+            settle(cageGoal <= 0), t.store(c.key, c.phi, c.delta);
+        else if (std::find(t.path.begin(), t.path.end(), c.key) != t.path.end())
+            settle(cageGoal <= 0);
+        else if (ss->ply + 1 >= co.depth)
+            settle(false);
+        else if (auto* h = t.probe(c.key))
+            c.phi = h->phi, c.delta = h->delta;
+        else
+        {
+            // First sight of this position: a quiet look by Stockfish
+            const int   unit = std::max(1, UCIEngine::to_cp(Value(1000), pos));
+            const Value lim  = Value(std::clamp(cageGoal * 1000 / unit, -8000, 8000));
+            (ss + 1)->ply    = ss->ply + 1;
+            if (!ours)
+            {
+                // Our turn in the child. Good enough already?
+                Value v = qsearch<NonPV>(pos, ss + 1, lim - 1, lim);
+                // Do not trust a first impression: confirm it with a short real search
+                if (v >= lim)
+                    v = std::min(v, search<NonPV>(pos, ss + 1, lim - 1, lim, co.confirm, false));
+                if (v >= lim)
+                    settle(true);
+                else
+                {
+                    c.phi   = 1 + std::clamp(int(lim - v) * co.eval / 5000, 0, 6);
+                    c.delta = 1 + replies / co.own;
+                }
+            }
+            else
+            {
+                // Opponent's turn: the fewer replies, the closer we are
+                int king = 0;
+                const Square ksq = pos.square<KING>(pos.side_to_move());
+                for (const auto& r : MoveList<LEGAL>(pos))
+                    king += r.from_sq() == ksq;
+                c.phi   = 1;
+                c.delta = replies + king * co.king;
+                if (cageGoal <= 0 && co.hold)
+                {
+                    // A position that we may be able to hold is worth a look, however many moves they have
+                    if (hold_probe(t, pos, c.key, false))
+                        settle(true);
+                    else if (t.probes[c.key].level[2] == 1)
+                        c.delta = std::min<u32>(c.delta, co.holdCost);
+                }
+                if (co.safe && replies <= co.safe)
+                {
+                    // Count only replies that do not lose at once
+                    int       safe = 0;
+                    StateInfo st2;
+                    for (const auto& x : MoveList<LEGAL>(pos))
+                    {
+                        do_move(pos, x, st2, nullptr);
+                        (ss + 2)->ply = ss->ply + 2;
+                        bool lost;
+                        if (!MoveList<LEGAL>(pos).size())
+                            lost = !pos.checkers() && cageGoal <= 0;
+                        else
+                            lost = qsearch<NonPV>(pos, ss + 2, lim - 1, lim) >= lim;
+                        safe += !lost;
+                        undo_move(pos, x);
+                    }
+                    c.delta = std::max(1, safe);
+                }
+                if (co.threat && !pos.checkers())
+                {
+                    // Would we reach the goal if the opponent could pass?
+                    StateInfo st2;
+                    do_null_move(pos, st2, ss + 1);
+                    (ss + 2)->ply = ss->ply + 2;
+                    const bool threat = qsearch<NonPV>(pos, ss + 2, lim - 1, lim) >= lim;
+                    undo_null_move(pos);
+                    if (threat)
+                        c.delta = std::max<u32>(1, c.delta * 100 / (100 + co.threat));
+                }
+            }
+            t.store(c.key, c.phi, c.delta);
+        }
+        undo_move(pos, m);
+        kids.push_back(c);
+    }
+
+    while (true)
+    {
+        // phi(n) = min delta(child), delta(n) = hardest child + number of other open children
+        u32    phi = INF, second = INF, hard = 0, open = 0;
+        Child* best = nullptr;
+        for (auto& c : kids)
+        {
+            const u32 d = c.cost();
+            if (d < phi)
+                second = phi, phi = d, best = &c;
+            else if (d < second)
+                second = d;
+            if (c.phi)
+                ++open, hard = std::max(hard, c.phi);
+        }
+        u32 delta = hard >= INF ? INF : open ? hard + open - 1 : 0;
+        if (phi == 0)
+            delta = INF;
+        if (delta == 0)
+            phi = INF;
+        if (phi >= phiLimit || delta >= deltaLimit || threads.stop || nodes >= cageLimit)
+        {
+            t.store(key, phi, delta);
+            return;
+        }
+        u32 childDelta = std::min(phiLimit, second >= INF ? INF : second + 1 + second * co.eps / 100);
+        if (childDelta < INF)
+            childDelta = std::max(best->delta + 1, u32(float(childDelta)));
+        const u32 childPhi =
+          deltaLimit >= INF ? INF : deltaLimit - (open > 0 ? open - 1 : 0);
+        do_move(pos, best->move, st, nullptr);
+        (ss + 1)->ply = ss->ply + 1;
+        t.path.push_back(key);
+        cage_visit(t, pos, ss + 1, !ours, childPhi, childDelta);
+        t.path.pop_back();
+        undo_move(pos, best->move);
+        if (auto* h = t.probe(best->key))
+            best->phi = h->phi, best->delta = h->delta;
+        else
+            best->phi = std::min(best->phi * 2, INF - 1), best->delta = std::min(best->delta * 2, INF - 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cagefish draw prover (after an idea of Heiner Marxen, 2002, widened).
+// The holder must never lose. We look for a closed set of positions: in each one
+// the holder has a move that stays in the set, and no move of the other side
+// leaves it. Such a set is a proof of a draw, whatever the score says, because
+// the holder can go round in it for ever. The holder gets only a few candidate
+// moves per position; that can miss a draw but can never invent one.
+struct Search::Worker::HoldGraph {
+    enum : u8 { OPEN, SAFE, LOST };
+    enum : u8 { INNER, MATE_BY_HOLDER, STALEMATE, BARE, JUDGED };
+    struct Cand {
+        Move move;
+        Key  key;
+        int  order;
+        Key  setup;  // where the holder's men stand after the move
+    };
+    struct Node {
+        std::string       fen;
+        std::vector<int>  parents;
+        std::vector<Cand> cand;  // holder's moves still to try, best last
+        int               child = -1;
+        Move              move  = Move::none();
+        Key               setup = 0;
+        u8                status = OPEN, leaf = INNER;
+        bool              holder = false, expanded = false;
+    };
+    std::vector<Node>            n;
+    std::unordered_map<Key, int> id;
+    std::unordered_map<Key, int> liked;  // setups that keep working are used again
+
+    static Key setup_of(const Position& p, Color us) {
+        Key k = 0;
+        for (PieceType t : {PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING})
+            k = (k ^ Key(p.pieces(us, t))) * 0x9E3779B97F4A7C15ULL, k ^= k >> 31;
+        return k;
+    }
+    int add(const Position& pos, Key k, bool holder) {
+        auto [it, fresh] = id.try_emplace(k, int(n.size()));
+        if (fresh)
+        {
+            n.emplace_back();
+            n.back().fen    = pos.fen();
+            n.back().holder = holder;
+        }
+        return it->second;
+    }
+};
+
+// Returns the node count of the closed set (0 = none found). `best` is the holder's move.
+int Search::Worker::hold_visit(HoldGraph& g, const Position& root, bool rootHolder, const HoldPlan& plan, Move& best) {
+
+    using G = HoldGraph;
+    g.n.clear(), g.id.clear(), g.liked.clear();
+    const Color us    = rootHolder ? root.side_to_move() : ~root.side_to_move();
+    auto        keyOf = [](const Position& p, bool holder) { return CageTable::sided(p.raw_key(), holder); };
+    auto        money = [&](const Position& p) {
+        int v = 0;
+        for (PieceType t : {PAWN, KNIGHT, BISHOP, ROOK, QUEEN})
+        {
+            const int w = t == PAWN ? 1 : t == ROOK ? 5 : t == QUEEN ? 9 : 3;
+            v += w * (popcount(p.pieces(us, t)) - popcount(p.pieces(~us, t)));
+        }
+        return v;
+    };
+    const int floor = money(root) - plan.loss;
+
+    std::deque<int>  todo;
+    std::vector<int> dead;
+    const int        rootId = g.add(root, keyOf(root, rootHolder), rootHolder);
+    todo.push_back(rootId);
+
+    // Give a holder node its next move; false when none is left
+    auto advance = [&](int i) {
+        auto& x  = g.n[i];
+        int   at = -1;
+        for (int c = int(x.cand.size()) - 1; c >= 0; --c)  // closing the circle comes first
+        {
+            auto it = g.id.find(x.cand[c].key);
+            if (it != g.id.end() && g.n[it->second].status != G::LOST && (g.n[it->second].expanded || g.n[it->second].status == G::SAFE))
+            {
+                at = c;
+                break;
+            }
+        }
+        while (!x.cand.empty())
+        {
+            if (at < 0)
+            {
+                int top = -(1 << 30);
+                for (int c = 0; c < int(x.cand.size()); ++c)
+                {
+                    auto      l = g.liked.find(x.cand[c].setup);
+                    const int v = x.cand[c].order
+                                + (l == g.liked.end() ? 0 : std::clamp(l->second, -30, 30) * (plan.eval ? 5 : 3));
+                    if (v >= top)
+                        top = v, at = c;
+                }
+            }
+            const int c = at;
+            at          = -1;
+            const auto cand = x.cand[c];
+            x.cand.erase(x.cand.begin() + c);
+            auto it = g.id.find(cand.key);
+            if (it != g.id.end() && g.n[it->second].status == G::LOST)
+                continue;
+            int child;
+            if (it != g.id.end())
+                child = it->second;
+            else
+            {
+                Position  p;
+                StateInfo a, b;
+                p.set(g.n[i].fen, root.is_chess960(), &a);
+                p.do_move(cand.move, b, nullptr);
+                child = g.add(p, cand.key, false);
+            }
+            auto& y = g.n[i];  // add() may have moved the nodes
+            y.child = child, y.move = cand.move, y.setup = cand.setup;
+            ++g.liked[cand.setup];
+            g.n[child].parents.push_back(i);
+            if (!g.n[child].expanded && g.n[child].status == G::OPEN)
+                todo.push_back(child);
+            return true;
+        }
+        return false;
+    };
+    auto lose = [&](int i) {
+        dead.push_back(i);
+        while (!dead.empty())
+        {
+            const int d = dead.back();
+            dead.pop_back();
+            if (g.n[d].status == G::LOST)
+                continue;
+            g.n[d].status      = G::LOST;
+            const auto parents = std::move(g.n[d].parents);
+            for (int q : parents)
+            {
+                if (g.n[q].status == G::LOST)
+                    continue;
+                if (!g.n[q].holder)
+                    dead.push_back(q);
+                else if (g.n[q].child == d)
+                {
+                    g.liked[g.n[q].setup] -= 4;
+                    if (!advance(q))
+                        dead.push_back(q);
+                }
+            }
+        }
+    };
+    auto needed = [&](int i) {
+        if (i == rootId)
+            return true;
+        for (int q : g.n[i].parents)
+            if (g.n[q].status != G::LOST && (!g.n[q].holder || g.n[q].child == i))
+                return true;
+        return false;
+    };
+
+    auto run = [&]() {
+        while (!todo.empty() && g.n[rootId].status != G::LOST)
+        {
+            if (threads.stop || nodes >= cageLimit || int(g.n.size()) >= plan.size)
+                return false;
+            const int i = todo.front();
+            todo.pop_front();
+            if (g.n[i].expanded || g.n[i].status != G::OPEN || !needed(i))
+                continue;
+            g.n[i].expanded = true;
+            Position  pos;
+            StateInfo st0, st;
+            pos.set(g.n[i].fen, root.is_chess960(), &st0);
+            const bool     holder = g.n[i].holder;
+            MoveList<LEGAL> moves(pos);
+            auto            leaf = [&](u8 why) { g.n[i].status = G::SAFE, g.n[i].leaf = why; };
+            if (!moves.size())
+            {
+                if (!pos.checkers())
+                    leaf(G::STALEMATE);
+                else if (holder)
+                    lose(i);
+                else
+                    leaf(G::MATE_BY_HOLDER);
+                continue;
+            }
+            if (pos.count<ALL_PIECES>(~us) == 1
+                || (pos.count<ALL_PIECES>(us) == 1 && pos.count<ALL_PIECES>(~us) == 2
+                    && (pos.pieces(~us, KNIGHT) | pos.pieces(~us, BISHOP))))
+            {
+                leaf(G::BARE);
+                continue;
+            }
+            if (!holder && money(pos) < floor)
+            {
+                lose(i);  // outside the plan, so we do not claim it
+                continue;
+            }
+            const int unit = std::max(1, UCIEngine::to_cp(Value(1000), pos));
+            if (plan.judge && holder && i != rootId)
+            {
+                const Value lim = Value(std::clamp(plan.goal * 1000 / unit, -8000, 8000));
+                accumulatorStacks[accNo].reset();
+                Value v = qsearch<NonPV>(pos, holdStack, lim - 1, lim);
+                if (v >= lim)
+                    v = std::min(v, search<NonPV>(pos, holdStack, lim - 1, lim, int(options["CageConfirm"]), false));
+                if (v >= lim && !threads.stop)
+                {
+                    leaf(G::JUDGED);
+                    continue;
+                }
+            }
+            if (!holder)
+            {
+                bool ok = true;
+                std::vector<int> kids;
+                for (const auto& m : moves)
+                {
+                    pos.do_move(m, st, nullptr);
+                    ++nodes;
+                    const int c = g.add(pos, keyOf(pos, true), true);
+                    pos.undo_move(m);
+                    if (g.n[c].status == G::LOST)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    kids.push_back(c);
+                }
+                if (!ok)
+                {
+                    lose(i);
+                    continue;
+                }
+                for (int c : kids)
+                {
+                    g.n[c].parents.push_back(i);
+                    if (!g.n[c].expanded && g.n[c].status == G::OPEN)
+                        todo.push_back(c);
+                }
+                continue;
+            }
+            std::vector<G::Cand> cand;
+            for (const auto& m : moves)
+            {
+                const PieceType pt    = type_of(pos.moved_piece(m));
+                const bool      check = pos.gives_check(m);
+                // The plan: which moves may the holder use?
+                if (i != rootId && !pos.checkers() && !(plan.take && pos.capture(m) && pos.see_ge(m, VALUE_ZERO))
+                    && ((plan.kind == HoldPlan::CHECKS && !check) || (plan.kind == HoldPlan::KING && pt != KING)
+                        || (plan.kind == HoldPlan::QUIET && pt == PAWN)))
+                    continue;
+                if (i == rootId && plan.first != Move::none() && m != plan.first)
+                    continue;
+                int order = 0;
+                if (plan.eval)
+                {
+                    accumulatorStacks[accNo].reset();
+                    do_move(pos, m, st, check, nullptr);
+                    order = MoveList<LEGAL>(pos).size() ? -int(qsearch<NonPV>(pos, holdStack, -VALUE_INFINITE, VALUE_INFINITE))
+                                                        : 30000;
+                    undo_move(pos, m);
+                    if (threads.stop)
+                        return false;
+                    cand.push_back({m, 0, order, 0});
+                    pos.do_move(m, st, nullptr);
+                }
+                else
+                {
+                    order = 40 * check + 100 * pos.capture(m) + (pt == KING ? 5 : pt == PAWN ? -20 : 0)
+                          - (pos.see_ge(m, VALUE_ZERO) ? 0 : 300);
+                    cand.push_back({m, 0, order, 0});
+                    pos.do_move(m, st, nullptr);
+                    ++nodes;
+                    if (!MoveList<LEGAL>(pos).size())
+                        cand.back().order = 30000;
+                }
+                cand.back().key   = keyOf(pos, false);
+                cand.back().setup = G::setup_of(pos, us);
+                pos.undo_move(m);
+            }
+            std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
+            // Keep the best few, and every move that leads back to a known position
+            if (int(cand.size()) > plan.width && !(i == rootId && plan.wideRoot))
+            {
+                std::vector<G::Cand> keep;
+                const usize          cut = cand.size() - plan.width;
+                for (usize c = 0; c < cand.size(); ++c)
+                    if (c >= cut || g.id.count(cand[c].key))
+                        keep.push_back(cand[c]);
+                cand = std::move(keep);
+            }
+            g.n[i].cand = std::move(cand);
+            if (!advance(i))
+                lose(i);
+        }
+        return g.n[rootId].status != G::LOST;
+    };
+
+    while (true)
+    {
+        if (!run())
+            return 0;
+        // Everything looks closed: walk through the set once more to be sure
+        std::vector<char> seen(g.n.size(), 0);
+        std::vector<int>  walk{rootId};
+        seen[rootId] = 1;
+        int size = 0;
+        for (usize w = 0; w < walk.size(); ++w)
+        {
+            const int i = walk[w];
+            ++size;
+            if (g.n[i].status == G::SAFE)
+                continue;
+            if (!g.n[i].expanded)
+            {
+                todo.push_back(i);
+                continue;
+            }
+            auto visit = [&](int c) {
+                if (!seen[c])
+                    seen[c] = 1, walk.push_back(c);
+            };
+            if (g.n[i].holder)
+                visit(g.n[i].child);
+            else
+            {
+                Position  pos;
+                StateInfo st0, st;
+                pos.set(g.n[i].fen, root.is_chess960(), &st0);
+                for (const auto& m : MoveList<LEGAL>(pos))
+                {
+                    pos.do_move(m, st, nullptr);
+                    visit(g.id.at(keyOf(pos, true)));
+                    pos.undo_move(m);
+                }
+            }
+        }
+        if (todo.empty())
+        {
+            best       = g.n[rootId].holder ? g.n[rootId].move : Move::none();
+            holdJudged = 0;
+            for (int i : walk)
+                holdJudged += g.n[i].leaf == G::JUDGED;
+            if (plan.dump)
+                for (int i : walk)
+                    sync_cout << "info string holdnode " << g.n[i].fen << " | "
+                              << (g.n[i].status == G::SAFE ? "leaf" + std::to_string(int(g.n[i].leaf))
+                                  : g.n[i].holder         ? UCIEngine::move(g.n[i].move, root.is_chess960())
+                                                          : std::string("all"))
+                              << sync_endl;
+            return size;
+        }
+    }
+}
+
+// Inside the cage search: can we simply hold this position? Small sets are tried
+// at once, bigger ones only where the cage search keeps coming back.
+bool Search::Worker::hold_probe(CageTable& t, const Position& pos, Key key, bool ours) {
+
+    static constexpr int SIZE[] = {60, 1500, 20000, 120000};
+    if (t.held.count(key))
+        return true;
+    auto& p = t.probes[key];
+    ++p.visits;
+    // Our turn: can we give check for ever? Their turn: can we sit still for ever?
+    for (int k = ours ? 0 : 2; k < (ours ? 2 : 4); ++k)
+    {
+        const int level = p.level[k];
+        if (level > 3 || p.visits <= level)
+            continue;
+        const u64 all = cageLimit == ~u64(0) ? u64(nodes) + 1000000 : cageLimit;
+        if (t.probeNodes + (level ? u64(SIZE[level]) * 8 : 0) > all * co.hold / 100)
+            continue;
+        HoldPlan plan;
+        plan.kind  = k == 0 ? HoldPlan::CHECKS : k == 1 ? HoldPlan::ANY : k == 2 ? HoldPlan::KING : HoldPlan::QUIET;
+        plan.width = k == 2 ? 8 : k == 3 ? 3 : 2;
+        plan.loss  = k < 2 ? 99 : 0;
+        plan.take  = k == 1;
+        plan.judge = true, plan.goal = int(options["HoldGoal"]);
+        plan.size = SIZE[level], plan.wideRoot = true;
+        Move         best   = Move::none();
+        const u64    before = nodes;
+        static HoldGraph g;
+        accNo       = 1;
+        const int n = hold_visit(g, pos, ours, plan, best);
+        accNo       = 0;
+        t.probeNodes += u64(nodes) - before;
+        if (n && !threads.stop)
+        {
+            t.held[key] = best;
+            return true;
+        }
+        p.level[k] = int(g.n.size()) >= plan.size ? level + 1 : 9;
+    }
+    return false;
+}
+
+// "go nodes N" with HoldMode on: try one plan after the other, small sets first
+void Search::Worker::hold_search(Stack* ss) {
+
+    HoldGraph g;
+    holdStack = ss + 1;
+    struct Try {
+        HoldPlan::Kind kind;
+        int            width, loss;
+        bool           eval;
+    };
+    const Try tries[] = {{HoldPlan::CHECKS, 2, 99, false}, {HoldPlan::KING, 2, 0, false},  {HoldPlan::QUIET, 2, 0, false},
+                         {HoldPlan::ANY, 2, 0, true},      {HoldPlan::CHECKS, 9, 99, false}, {HoldPlan::KING, 8, 0, false},
+                         {HoldPlan::QUIET, 3, 0, true},    {HoldPlan::ANY, 3, 99, true},     {HoldPlan::ANY, 6, 3, true}};
+    const int only = int(options["HoldTry"]);
+    std::string text = "open";
+    Move        best = Move::none();
+    for (int size = 300; text == "open" && size <= 5000000 && !threads.stop && nodes < cageLimit; size *= 5)
+    {
+        bool grew = false;
+        for (usize i = 0; i < std::size(tries) && !threads.stop && nodes < cageLimit; ++i)
+        {
+            if (only && only != 20 && only != int(i) + 1)
+                continue;
+            HoldPlan plan;
+            plan.kind = tries[i].kind, plan.width = tries[i].width, plan.loss = tries[i].loss, plan.eval = tries[i].eval;
+            if (only == 20)
+            {
+                if (i)
+                    break;
+                plan.kind = HoldPlan::Kind(int(options["XKind"])), plan.width = int(options["XWidth"]);
+                plan.loss = int(options["XLoss"]), plan.eval = int(options["XEval"]), plan.take = int(options["XTake"]);
+            }
+            plan.first = limits.searchmoves.size() == 1 ? rootMoves[0].pv[0] : Move::none();
+            plan.size = size, plan.dump = int(options["HoldDump"]), plan.wideRoot = true;
+            plan.judge = int(options["HoldMode"]) == 2, plan.goal = int(options["HoldGoal"]);
+            const int n = hold_visit(g, rootPos, true, plan, best);
+            grew |= int(g.n.size()) >= size;
+            if (n)
+            {
+                text = std::string(holdJudged ? "judged" : "proved") + " plan " + std::to_string(i + 1) + " size "
+                     + std::to_string(n) + " leaves " + std::to_string(holdJudged);
+                break;
+            }
+        }
+        if (!grew)
+            break;
+    }
+    if (best == Move::none())
+        best = rootMoves[0].pv[0];
+    sync_cout << "info string hold " << text << " nodes " << u64(nodes) << " move "
+              << UCIEngine::move(best, rootPos.is_chess960()) << sync_endl;
+    main_manager()->updates.onBestmove(UCIEngine::move(best, rootPos.is_chess960()), "");
+}
+
+void CageBoard::publish(Move m_, const std::string& line_, int goal_, int below_, bool sure_) {
+    std::lock_guard<std::mutex> guard(m);
+    move = m_, line = line_, goal = goal_, below = below_, sure = sure_;
+    found = true;
+}
+
+void CageBoard::withdraw() {
+    std::lock_guard<std::mutex> guard(m);
+    found = false;
+}
+
+// Does the cage know something better than a score of v?
+bool CageBoard::beats(Value v, const Position& pos) const {
+    if (!found || v == -VALUE_INFINITE || is_win(v))
+        return false;
+    // A mate that Stockfish has found is a proof, a judged draw is not
+    return is_loss(v) ? goal > 0 || sure : UCIEngine::to_cp(v, pos) < below;
+}
+
+// Prepare a stack and the values that a normal search expects to find
+Search::Stack* Search::Worker::cage_prepare(Stack* stack) {
+
+    Stack* ss                  = stack + 7;
+    for (int i = 7; i > 0; --i)
+    {
+        (ss - i)->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
+        (ss - i)->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
+        (ss - i)->staticEval                    = VALUE_NONE;
+    }
+    for (int i = 0; i <= MAX_PLY + 2; ++i)
+    {
+        (ss + i)->ply                           = i;
+        (ss + i)->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
+        (ss + i)->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
+    }
+
+    read_cage_options();
+    optimism[WHITE] = optimism[BLACK] = VALUE_ZERO;
+    // What a normal search expects to find prepared
+    rootDelta = 100, rootDepth = 60, nmpMinPly = 0, selDepth = 0, pvIdx = 0;
+    lowPlyHistory.fill(97);
+    for (int i = 0; i < 7; ++i)
+        (ss - i)->currentMove = Move::none();
+
+    return ss;
+}
+
+#include "save_search.h"
+
+void Search::Worker::cage_search() {
+
+    constexpr u32 INF = CageTable::INF;
+    static CageTable table;
+    table.clear();
+
+    Stack  stack[MAX_PLY + 10] = {}, second[MAX_PLY + 10];
+    Stack* ss                  = cage_prepare(stack);
+    std::copy(std::begin(stack), std::end(stack), std::begin(second));
+    holdStack = second + 8;
+    cageGoal  = int(options["CageGoal"]);
+    cageLimit = limits.nodes ? u64(limits.nodes) : ~u64(0);
+    if (int(options["HoldMode"]))
+    {
+        hold_search(ss);
+        return;
+    }
+
+    cage_visit(table, rootPos, ss, true, INF, INF);
+
+    u32         phi, delta;
+    std::string roots, line;
+    const auto  pv = cage_line(table, phi, delta, &roots);
+    for (Move m : pv)
+        line += " " + UCIEngine::move(m, rootPos.is_chess960());
+    sync_cout << "info string cage " << (phi == 0 ? "reached" : delta == 0 ? "refuted" : "open")
+              << " cost " << phi << " against " << delta << " nodes " << u64(nodes) << " line" << line
+              << " roots" << roots << sync_endl;
+    main_manager()->updates.onBestmove(pv.empty() ? "0000" : UCIEngine::move(pv[0], false), "");
+}
+
+// The cage search as one thread of a normal search. It works on its questions in turns, shares
+// the hash table with Stockfish in both directions, and joins the normal search when Stockfish
+// sees a win by itself or when there is nothing left to ask.
+void Search::Worker::cage_thread() {
+
+    constexpr u32 INF = CageTable::INF;
+    struct Question {
+        int  goal, below, share;  // believe it when Stockfish's score is below `below`
+        bool open = true;
+    };
+    const int   saveShare = int(options["Save"]);
+    Question    ask[] = {{500, 200, int(options["CageShare"])}, {250, 100, 1}, {-30, -200, 1}};
+    if (saveShare)
+        ask[2].open = false;  // the save search asks this better
+    auto&       board = threads.cageBoard;
+    static std::unique_ptr<CageTable> tables[std::size(ask)];
+    for (auto& t : tables)
+    {
+        if (!t)
+            t = std::make_unique<CageTable>(), t->seenMax = 300000;
+        t->clear();
+    }
+    Stack stack[MAX_PLY + 10] = {}, second[MAX_PLY + 10];
+    Stack* ss      = nullptr;
+    auto   prepare = [&] {
+        std::memset(static_cast<void*>(stack), 0, sizeof stack);
+        ss = cage_prepare(stack);
+        std::copy(std::begin(stack), std::end(stack), std::begin(second));
+        holdStack = second + 8;
+    };
+    auto text = [&](const std::vector<Move>& pv) {
+        std::string line;
+        for (Move m : pv)
+            line += (line.empty() ? "" : " ") + UCIEngine::move(m, rootPos.is_chess960());
+        return line;
+    };
+
+    // Save search: two trees that weigh "few own moves left" differently, because each finds
+    // draws that the other one misses
+    struct Saver {
+        SaveTree t;
+        int      scale, mad, share;
+        bool     told = false;
+    };
+    static Saver savers[2];
+    savers[0].scale = 32, savers[0].mad = 1, savers[0].share = saveShare;
+    savers[1].scale = 16, savers[1].mad = 0, savers[1].share = (saveShare + 1) / 2;
+    for (auto& s : savers)
+        s.t.clear(rootPos.side_to_move()), s.told = false;
+    int  speaker = -1;     // the tree whose claim is on the board
+    bool won     = false;  // a forced win beats every draw
+    if (saveShare)
+    {
+        // Still on the way of the last proof? Then go on with it
+        auto it = board.plan.find(rootPos.raw_key());
+        if (it != board.plan.end() && MoveList<LEGAL>(rootPos).contains(it->second))
+            board.publish(it->second, UCIEngine::move(it->second, rootPos.is_chess960()), ask[2].goal, ask[2].below, false);
+    }
+
+    for (u64 slice = 100000; !threads.stop; slice = std::min<u64>(slice * 3 / 2, 3000000))
+    {
+        bool busy = false;
+        for (usize q = 0; q < std::size(ask) && !threads.stop; ++q)
+        {
+            const int score = board.score;
+            if (!ask[q].open || (score != 0x7fffffff && score >= 200))
+                continue;
+            busy = true;
+            if (ask[q].goal <= 0 && (score == 0x7fffffff || score >= ask[q].below))
+                continue;
+            prepare();
+            cageGoal  = ask[q].goal;
+            if (cageGoal > 0)
+                co.hold = 0;
+            else
+                co.hold = 50;
+            cageLimit = u64(nodes) + slice * ask[q].share;
+            tables[q]->path.clear();
+            cage_visit(*tables[q], rootPos, ss, true, INF, INF);
+            auto* r = tables[q]->probe(CageTable::sided(rootPos.raw_key(), true));
+            if (!r || (r->phi && r->delta))
+                continue;
+            ask[q].open = false;
+            if (r->phi == 0)
+            {
+                u32        phi, delta;
+                const auto pv = cage_line(*tables[q], phi, delta, nullptr);
+                if (pv.empty())
+                    continue;
+                const std::string line = text(pv);
+                sync_cout << "info string cage found " << cageGoal << " below " << ask[q].below << " nodes "
+                          << u64(nodes) << " line " << line << sync_endl;
+                board.publish(pv[0], line, cageGoal, ask[q].below);
+                won |= cageGoal > 0;
+                for (usize k = q + 1; k < std::size(ask); ++k)
+                    ask[k].open = false;  // a smaller promise is of no use now
+            }
+        }
+        // Are we lost? Only then is it time to give everything away. Not when Stockfish has seen a
+        // forced mate: that is a proof already
+        for (int i = 0; i < 2 && saveShare && !won && !threads.stop; ++i)
+        {
+            auto&     s     = savers[i];
+            const int score = board.score;
+            if (score == 0x7fffffff || score >= ask[2].below || score <= -30000 || s.t.claim.final || s.t.n.size() >= 3000000
+                || (!s.t.n.empty() && s.t.n[0].lost()))
+                continue;
+            if (speaker >= 0 && speaker != i)
+                continue;  // spend the time on checking the claim that we have
+            busy = true;
+            prepare();
+            read_save_options();
+            so.scale = s.scale, so.mad = s.mad, so.goal = ask[2].goal;
+            cageLimit = u64(nodes) + slice * s.share;
+            save_run(s.t, ss);
+            const auto& c    = s.t.claim;
+            const bool  good = c.size && (!c.judged || c.depth >= so.publish);
+            if (good)
+            {
+                if (speaker < 0)
+                    sync_cout << "info string save found a draw, positions " << c.size << " judged " << c.judged << " nodes "
+                              << u64(nodes) << " line " << text(c.line) << sync_endl;
+                speaker    = i;
+                board.plan = c.plan;
+                board.publish(c.line[0], text(c.line), ask[2].goal, ask[2].below, !c.judged);
+            }
+            else if (speaker == i && !threads.stop)
+            {
+                sync_cout << "info string save takes the draw back, nodes " << u64(nodes) << sync_endl;
+                speaker = -1;
+                board.plan.clear(), board.withdraw();
+            }
+        }
+        if (!busy)
+            break;
+    }
+    if (threads.stop)
+        return;
+    rootDepth = 0, selDepth = 0, nmpMinPly = 0, cageHelper = false;
+    iterative_deepening();
+}
+
+// The line behind the numbers in the table
+std::vector<Move> Search::Worker::cage_line(CageTable& table, u32& phi, u32& delta, std::string* roots) {
+
+    constexpr u32 INF = CageTable::INF;
+
+    // Report the line: at our nodes the move closest to the goal, at theirs the hardest defence
+    auto*             r = table.probe(CageTable::sided(rootPos.raw_key(), true));
+    phi = r ? r->phi : 1, delta = r ? r->delta : 1;
+    std::vector<Move> pv;
+    std::deque<StateInfo> sts;
+    bool                  ours = true;
+    while (pv.size() < 60)
+    {
+        if (ours && table.held.count(CageTable::sided(rootPos.raw_key(), true)))
+        {
+            pv.push_back(table.held[CageTable::sided(rootPos.raw_key(), true)]);
+            break;
+        }
+        Move m = Move::none();
+        u32  bestScore = INF + 1;
+        for (const auto& x : MoveList<LEGAL>(rootPos))
+        {
+            StateInfo st;
+            rootPos.do_move(x, st, nullptr);
+            const bool dead = !MoveList<LEGAL>(rootPos).size();
+            auto*      h    = table.probe(CageTable::sided(rootPos.raw_key(), !ours));
+            u32        v    = h ? h->delta : INF;
+            const u32  p    = h ? h->phi : 1;
+            if (dead)
+                v = (rootPos.checkers() ? ours : cageGoal <= 0) == ours ? 0 : INF;
+            rootPos.undo_move(x);
+            if (pv.empty() && h && roots)
+                *roots += " " + UCIEngine::move(x, rootPos.is_chess960()) + ":" + std::to_string(v) + "/"
+                       + std::to_string(p);
+            if (v < bestScore)
+                bestScore = v, m = x;
+        }
+        if (m == Move::none())
+            break;
+        pv.push_back(m);
+        sts.emplace_back();
+        rootPos.do_move(m, sts.back(), nullptr);
+        ours = !ours;
+        if (rootPos.is_repetition(int(pv.size())))
+            break;
+    }
+    for (usize i = pv.size(); i-- > 0;)
+        rootPos.undo_move(pv[i]);
+    return pv;
+}
+
 // Main iterative deepening loop. It calls search() repeatedly with increasing
 // depth until the allocated thinking time has been consumed, the user stops
 // the search, or the maximum search depth is reached.
+// A rival never looks at the move that Stockfish likes best at the moment. All other moves get
+// the full search that they would only get if the favourite failed. A second rival also leaves
+// out the favourite of the first one, and so on.
+void Search::Worker::skip_favourites() {
+    std::vector<Move> out;
+    for (int k = 0; k < rival; ++k)
+    {
+        const Move m = threads.cageBoard.favourite[k];
+        if (m != Move::none() && std::find(out.begin(), out.end(), m) == out.end())
+            out.push_back(m);
+    }
+    const auto unwanted = [&](const RootMove& r) { return std::find(out.begin(), out.end(), r.pv[0]) != out.end(); };
+    if (rootMoves.size() + skipped.size() <= out.size())
+        return;
+    RootMoves back;
+    for (auto& r : skipped)
+        if (!unwanted(r))
+            back.push_back(r);
+    skipped.erase(std::remove_if(skipped.begin(), skipped.end(), [&](const RootMove& r) { return !unwanted(r); }), skipped.end());
+    for (auto& r : rootMoves)
+        if (unwanted(r))
+            skipped.push_back(r);
+    rootMoves.erase(std::remove_if(rootMoves.begin(), rootMoves.end(), unwanted), rootMoves.end());
+    for (auto& r : back)
+        rootMoves.push_back(r);
+}
+
 bool Search::Worker::iterative_deepening() {
 
     SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
@@ -334,6 +1415,8 @@ bool Search::Worker::iterative_deepening() {
            && !(limits.depth && mainThread && rootDepth >= limits.depth))
     {
         rootDepth++;
+        if (rival)
+            skip_favourites();
 
         // Age out PV variability metric and signal the start of a new iteration
         if (mainThread)
@@ -551,6 +1634,9 @@ bool Search::Worker::iterative_deepening() {
             && VALUE_MATE - std::abs(rootMoves[0].score) <= 2 * limits.mate)
             threads.stop = true;
 
+        if (rival && !threads.stop)
+            threads.cageBoard.favourite[rival] = rootMoves[0].pv[0];
+
         if (!mainThread)
             continue;
 
@@ -657,7 +1743,7 @@ void Search::Worker::do_move(
 
     ++nodes;
 
-    Dirties& dirties = accumulatorStack.push();
+    Dirties& dirties = accumulatorStacks[accNo].push();
     pos.do_move(move, st, givesCheck, dirties, &tt, &sharedHistory);
 
     if (ss != nullptr)
@@ -680,7 +1766,7 @@ void Search::Worker::do_null_move(Position& pos, StateInfo& st, Stack* const ss)
 
 void Search::Worker::undo_move(Position& pos, const Move move) {
     pos.undo_move(move);
-    accumulatorStack.pop();
+    accumulatorStacks[accNo].pop();
 }
 
 void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
@@ -1161,6 +2247,10 @@ moves_loop:  // When in check, search starts here
         if (ss->ttPv)
             r += 929;
 
+        // The rival looks harder at quiet ideas of its own side near the root
+        if (rival && rivalWide && ss->ply < rivalWidePly && us == rootPos.side_to_move())
+            r -= rivalWide;
+
         // Step 15. Pruning at shallow depths.
         // Depth conditions are important for mate finding.
         if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
@@ -1618,7 +2708,7 @@ moves_loop:  // When in check, search starts here
 
     // Step 24. Write gathered information in transposition table. Note that the
     // static evaluation is saved as it was before correction history.
-    if (!excludedMove && !(rootNode && pvIdx))
+    if (!excludedMove && !(rootNode && (pvIdx || rival)))
         ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
                        bestValue >= beta    ? BOUND_LOWER
                        : PvNode && bestMove ? BOUND_EXACT
@@ -1899,7 +2989,7 @@ TimePoint Search::Worker::elapsed() const {
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
 Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable,
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStacks[accNo], refreshTable,
                           optimism[pos.side_to_move()]);
 }
 
@@ -2271,7 +3361,7 @@ void syzygy_extend_pv(const OptionsMap&         options,
 }
 
 void SearchManager::output_pv(Search::Worker&           worker,
-                              const ThreadPool&         threads,
+                              ThreadPool&               threads,
                               const TranspositionTable& tt,
                               Depth                     depth) {
 
@@ -2319,6 +3409,20 @@ void SearchManager::output_pv(Search::Worker&           worker,
                    : rootMoves[i].inexactUpper ? "upperbound"
                                                : "";
 
+        std::string boundText = bound;
+        if (i == 0 && multiPV == 1)
+        {
+            const int cp = is_decisive(v) ? (v > 0 ? 30000 : -30000) : UCIEngine::to_cp(v, pos);
+            if (depth > 1)
+                threads.cageBoard.score = cp, threads.cageBoard.favourite[0] = rootMoves[0].pv[0];
+            if (threads.cageBoard.beats(v, pos))
+            {
+                std::lock_guard<std::mutex> guard(threads.cageBoard.m);
+                const int unit = std::max(1, UCIEngine::to_cp(Value(1000), pos));
+                v = Value(std::max(cp, threads.cageBoard.goal) * 1000 / unit), pv = threads.cageBoard.line, boundText = "";
+            }
+        }
+
         InfoFull info;
 
         info.depth    = d;
@@ -2329,7 +3433,7 @@ void SearchManager::output_pv(Search::Worker&           worker,
 
         // TB and previous scores are exact, even though their flags may say otherwise
         if (!(isTBScore || usePreviousScore))
-            info.bound = bound;
+            info.bound = boundText;
 
         TimePoint time = std::max(TimePoint(1), tm.elapsed_time());
         info.timeMs    = time;

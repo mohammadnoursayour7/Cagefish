@@ -598,6 +598,11 @@ class NumaConfig {
         if (!l3Success)
             cfg = from_system_numa(respectProcessAffinity, is_cpu_allowed);
 
+        // Some systems (Wine without NUMA data) report no processor at all
+        if (cfg.nodeByCpu.empty())
+            for (CpuIndex c = 0; c < SYSTEM_THREADS_NB; ++c)
+                cfg.add_cpu_to_node(NumaIndex{0}, c);
+
     #if defined(_WIN64)
         // Split the NUMA nodes to be contained within a group if necessary.
         // This is needed between Windows 10 Build 20348 and Windows 11, because
@@ -1201,7 +1206,7 @@ class NumaConfig {
             {
                 if (is_cpu_allowed(c))
                 {
-                    domain.systemNumaIndex = systemConfig.nodeByCpu.at(c);
+                    domain.systemNumaIndex = systemConfig.is_cpu_assigned(c) ? systemConfig.nodeByCpu.at(c) : 0;
                     domain.cpus.insert(c);
                 }
                 seenCpus.insert(c);
@@ -1233,7 +1238,7 @@ class NumaConfig {
                 domain.cpus = readCacheMembers(info, is_cpu_allowed);
                 if (!domain.cpus.empty())
                 {
-                    domain.systemNumaIndex = systemConfig.nodeByCpu.at(*domain.cpus.begin());
+                    domain.systemNumaIndex = systemConfig.is_cpu_assigned(*domain.cpus.begin()) ? systemConfig.nodeByCpu.at(*domain.cpus.begin()) : 0;
                     l3Domains.push_back(std::move(domain));
                 }
             }

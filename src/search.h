@@ -28,6 +28,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include <cstring>
 
@@ -297,7 +299,7 @@ class SearchManager: public ISearchManager {
     void check_time(Search::Worker& worker) override;
 
     void output_pv(Search::Worker&           worker,
-                   const ThreadPool&         threads,
+                   ThreadPool&               threads,
                    const TranspositionTable& tt,
                    Depth                     depth);
 
@@ -340,6 +342,10 @@ class Worker {
     // It searches from the root position and outputs the "bestmove".
     void start_searching();
 
+    int  rival      = 0;      // this thread leaves out so many favourite moves
+    int  rivalWide = 0, rivalWidePly = 0;
+    bool cageHelper = false;  // this thread asks the cage questions at the moment
+
     bool is_mainthread() const { return threadIdx == 0; }
 
     void ensure_network_replicated();
@@ -357,6 +363,52 @@ class Worker {
 
    private:
     bool iterative_deepening();
+
+    // Cagefish "cage" search: can the side to move force a score of at least `goal`?
+    // Proof-number search, so it follows lines where the opponent has few moves.
+    struct CageTable;
+    void cage_search();
+    void cage_thread();
+    void skip_favourites();
+    std::vector<RootMove> skipped;
+    Stack* cage_prepare(Stack* stack);
+    std::vector<Move> cage_line(CageTable& t, u32& phi, u32& delta, std::string* roots);
+    void read_cage_options();
+    struct {
+        int hold, depth, maxMoves, maxKing, confirm, eval, own, king, holdCost, safe, threat, eps;
+    } co;
+    void cage_visit(CageTable& t, Position& pos, Stack* ss, bool ours, u32 phiLimit, u32 deltaLimit);
+    // Cagefish draw prover: is there a closed set of positions the holder never has to leave?
+    struct HoldGraph;
+    struct HoldPlan {
+        enum Kind { ANY, CHECKS, KING, QUIET } kind = ANY;
+        int  width = 2, loss = 0, size = 1000, goal = 0;
+        bool eval = false, judge = false, dump = false, wideRoot = false, take = false;
+        Move first = Move::none();
+    };
+    int    hold_visit(HoldGraph& g, const Position& root, bool rootHolder, const HoldPlan& plan, Move& best);
+    void   hold_search(Stack* ss);
+    bool   hold_probe(CageTable& t, const Position& pos, Key key, bool ours);
+    // Cagefish "save" search: when we are losing, can we force a draw by giving everything away?
+    struct SaveTree;
+    struct {
+        int goal, confirm, verify, king, piece, pawn, scale, reply, own, locked, depth, eps, step, maxVerify, breadth, mad, trace, publish;
+        usize maxTree;
+    } so;
+    int               save_freedom(const Position& pos, Color us) const;
+    Value             save_judge(Position& pos, Stack* ss, int budget);
+    Value             save_goal(const Position& pos) const;
+    void              save_first_look(SaveTree& t, u32 i, Position& pos, Stack* ss);
+    void              save_visit(SaveTree& t, u32 i, Position& pos, Stack* ss, u32 phiLimit, u32 deltaLimit);
+    int               save_verify(SaveTree& t, const Position& root, Stack* ss, int depth, int& judged, std::unordered_map<Key, Move>& plan);
+    void              save_run(SaveTree& t, Stack* ss);
+    std::vector<Move> save_line(const SaveTree& t) const;
+    void              read_save_options();
+    void              save_search();
+    Stack* holdStack  = nullptr;
+    int    holdJudged = 0;
+    int  cageGoal = 0;
+    u64  cageLimit = 0;
 
     void do_move(Position& pos, const Move move, StateInfo& st, Stack* const ss);
     void
@@ -419,7 +471,8 @@ class Worker {
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
 
     // Used by NNUE
-    Eval::NNUE::AccumulatorStack  accumulatorStack;
+    Eval::NNUE::AccumulatorStack  accumulatorStacks[2];  // the second one is for the draw prover
+    int                           accNo = 0;
     Eval::NNUE::AccumulatorCaches refreshTable;
 
     friend class Stockfish::ThreadPool;

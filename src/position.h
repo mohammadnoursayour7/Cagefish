@@ -159,6 +159,7 @@ class Position {
 
     // Accessing hash keys
     Key key() const;
+    Key raw_key() const { return st->key; }
     Key prefetch_key(Move m) const;
     Key material_key() const;
     Key pawn_key() const;
