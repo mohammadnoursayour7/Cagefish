@@ -58,6 +58,7 @@ Cagefish is a UCI engine without its own board. Use it in a chess program such a
 1. Download the zip from the [latest release](../../releases/latest) and unpack it. It needs 64-bit Windows and a processor with AVX2.
 2. Add `Cagefish.exe` as an engine in your chess program.
 3. Set **Threads** to 4 and **Hash** to 1024. With 2 threads there are no rivals, and with 1 thread it plays like normal Stockfish.
+4. **Keep the engine on 1 line** (`MultiPV` 1, the default). Chess programs may call this the number of lines or variations. With 2 or more lines, Cagefish will not play a move that only the cage search or the stalemate search has found.
 
 To ask about one position in plain words, keep `AskCagefish.exe` in the same folder, double-click it and paste the position (FEN).
 
