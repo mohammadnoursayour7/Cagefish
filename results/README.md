@@ -13,6 +13,8 @@
 
 The positions and solutions belong to a licensed database, so they are not here.
 
-The three `RULES` files are copies of the rules as they were written before each part. They use the old name StudyBrain 6, which was the same engine, and they mention scripts and folders that are not published here. "nour" is the author.
+`results_multipv2_851.csv` has the 851 hard studies again, with two more columns for Stockfish 19 searching two lines (MultiPV 2): `mpv` (1 = solved) and `mpvline` (1 = played the whole printed main line). [`RESULTS_multipv2.md`](RESULTS_multipv2.md) is the summary of that test.
+
+The `RULES` files are copies of the rules as they were written before each part. The first three use the old name StudyBrain 6, which was the same engine. They and the summary mention scripts and folders that are not published here. "nour" is the author.
 
 In the first part, some games were first ended one repetition too early. They were played on under the correct rule for both engines, and the file has the corrected results.

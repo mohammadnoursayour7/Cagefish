@@ -46,7 +46,8 @@ Please read these numbers with care:
 
 - "Hard" means that Stockfish 19 misses the first move in a short search (1 thread, 1 million positions). This favours Cagefish.
 - On easy studies there was no clear difference.
-- Stockfish ran in its normal setting. With MultiPV 2 it came much closer in earlier tests of the first move.
+- In this table Stockfish ran in its normal setting. When it searches its two best lines (MultiPV 2), it solved 693 of the 851 hard studies. Cagefish still solved more wins (489 against 436 of 540), but on draws the lead (264 against 257 of 311) could be chance.
+- Each engine played each study once, and results change a little from run to run.
 - **This is not a claim that Cagefish is stronger in normal games.** It is a tool for studies.
 
 The rules, written before each part was played, and the result of every study are in [`results`](results).
